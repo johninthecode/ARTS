@@ -136,7 +136,8 @@ docker compose up -d          # 拉取 ruoji6/artex 镜像 + postgres
 # → http://localhost:8787
 ```
 
-镜像已含常用工具（ripgrep/curl/vim/npm/nmap…）；`./skills` 与 `./data` 以绑定挂载持久化。
+镜像已含常用工具（ripgrep/curl/vim/npm/nmap…）；`./skills` 与 `./data` 以绑定挂载持久化。容器内服务以 UID/GID `1000:1000` 运行；请确保这两个宿主机目录可由该用户读写（例如 `sudo chown -R 1000:1000 data skills`），避免权限错误。
+Shell、文件写入、WebFetch、外部搜索、MCP，以及可执行自定义工具在运行前都需要在 ARTEX 审批页由用户明确批准；未配置审批服务时这些高影响调用会被阻止。只批准你拥有或获准测试的目标与操作。
 
 `.env` 中默认 `ARTEX_IMAGE=ruoji6/artex`，`ARTEX_TAG=latest` 使用最新镜像，也可固定为 `v0.3.17`（完整镜像地址 `ruoji6/artex:v0.3.17`）。镜像支持 `linux/amd64` 和 `linux/arm64`，Docker 会自动选择与宿主机匹配的架构，ARM64 Kali 无需自行编译。初次部署请修改 `POSTGRES_PASSWORD`；运行服务无需配置 Docker Hub 发布 Token。
 

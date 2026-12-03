@@ -101,7 +101,19 @@ func TestIdentityAcrossRoutes(t *testing.T) {
 				if route != "direct" {
 					cfg.Proxy = proxy.URL
 				}
-				result := callFetch(t, New(cfg), target.URL+"/start", true)
+				result := callFetch(t, newWithPrivateAddresses(cfg, true), target.URL+"/start", true)
+				if route == "fallback" {
+					if !result.IsError {
+						t.Fatalf("failed proxy request unexpectedly succeeded: %+v", result)
+					}
+					if targetCalls.Load() != 0 {
+						t.Fatalf("proxy failure bypassed the proxy and reached target %d times", targetCalls.Load())
+					}
+					if proxyCalls.Load() != 1 {
+						t.Errorf("proxy calls = %d, want 1", proxyCalls.Load())
+					}
+					return
+				}
 				for _, want := range []string{"[200 OK]", "# Page", "=== RECON ===", "keep", "/app.js", "csrf(hidden=token)"} {
 					if result.IsError || !strings.Contains(result.Flatten(), want) {
 						t.Fatalf("missing %q in result: %+v", want, result)
@@ -134,7 +146,7 @@ func TestTLSAndStaticAssetGuard(t *testing.T) {
 	if err := os.WriteFile(certPath, cert, 0600); err != nil {
 		t.Fatal(err)
 	}
-	tool := New(actool.WebFetchConfig{CACert: certPath})
+	tool := newWithPrivateAddresses(actool.WebFetchConfig{CACert: certPath}, true)
 	if result := callFetch(t, tool, server.URL, false); result.IsError || !strings.Contains(result.Flatten(), "verified") {
 		t.Fatalf("CA trust lost: %+v", result)
 	}
@@ -148,7 +160,7 @@ func TestTLSAndStaticAssetGuard(t *testing.T) {
 
 func TestIdentitySelectedForEachCall(t *testing.T) {
 	t.Setenv("ARTEX_HTTP_USER_AGENT", "Before-Tool-Creation")
-	tool := New(actool.WebFetchConfig{})
+	tool := newWithPrivateAddresses(actool.WebFetchConfig{}, true)
 	seen := make(chan string, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen <- r.UserAgent()
@@ -163,6 +175,44 @@ func TestIdentitySelectedForEachCall(t *testing.T) {
 		if got := <-seen; got != want {
 			t.Fatalf("identity cached across calls: got %q, want %q", got, want)
 		}
+	}
+}
+
+func TestBlocksNonPublicDestinations(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		fmt.Fprint(w, "must not be reached")
+	}))
+	defer server.Close()
+
+	for _, target := range []string{
+		server.URL,
+		"http://127.0.0.1/",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://[::1]/",
+	} {
+		result := callFetch(t, New(actool.WebFetchConfig{}), target, false)
+		if !result.IsError {
+			t.Errorf("non-public target %q was not rejected: %+v", target, result)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Errorf("private HTTP server received %d requests", calls.Load())
+	}
+}
+
+func TestRedirectCannotReachNonPublicDestination(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	defer server.Close()
+	client, err := newFetchClient(actool.WebFetchConfig{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	from, _ := http.NewRequest(http.MethodGet, "https://example.com/", nil)
+	to, _ := http.NewRequest(http.MethodGet, server.URL, nil)
+	if err := client.CheckRedirect(to, []*http.Request{from}); err == nil {
+		t.Fatal("redirect to a private destination was not blocked")
 	}
 }
 

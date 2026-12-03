@@ -1,16 +1,13 @@
-// Package guard implements the safety boundary layer (docs §11): an audit log,
-// user-configured intercept-rule evaluation, and Observer/G5 failure attribution.
+// Package guard implements mandatory human approvals for high-impact tools,
+// user-configured intercept rules, audit logging, and failure attribution.
 // Every tool call passes through the PreToolUse hook before executing.
-// (The RoE authorization-scope mechanism was removed; a replacement may be added
-// later.) Destructive/exfil gating is no longer hard-coded here — it lives in the
-// DB intercept rules (seeded as ordinary [内置] rules, so users can disable or
-// delete them), evaluated via applyIntercept.
 package guard
 
 import (
 	"context"
 	"encoding/json"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,6 +31,7 @@ type Guard struct {
 	attrib      map[string]int // failure attribution counts (Observer / G5)
 	reg         *hook.Registry
 	interceptor *intercept.Interceptor // optional; nil disables user-configured rules
+	approvalSet map[string]struct{}
 }
 
 // New creates a Guard without user-configured intercept rules (used for pentest
@@ -44,7 +42,7 @@ func New() *Guard { return newGuard(nil) }
 func NewWithInterceptor(ic *intercept.Interceptor) *Guard { return newGuard(ic) }
 
 func newGuard(ic *intercept.Interceptor) *Guard {
-	g := &Guard{attrib: map[string]int{}, interceptor: ic}
+	g := &Guard{attrib: map[string]int{}, interceptor: ic, approvalSet: map[string]struct{}{}}
 	g.reg = hook.NewRegistry().
 		On(hook.PreToolUse, g.preToolUse).
 		On(hook.PostToolUse, g.postToolUse)
@@ -54,11 +52,30 @@ func newGuard(ic *intercept.Interceptor) *Guard {
 // Hooks returns the hook registry to attach to an agent session.
 func (g *Guard) Hooks() *hook.Registry { return g.reg }
 
+// RequireApprovalForTools adds dynamically configured command/script/http tools
+// to the mandatory human-approval set.
+func (g *Guard) RequireApprovalForTools(names []string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, name := range names {
+		g.approvalSet[name] = struct{}{}
+	}
+}
+
+func (g *Guard) mustApproveTool(name string) bool {
+	if requiresHumanApproval(name) {
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	_, ok := g.approvalSet[name]
+	return ok
+}
+
 func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 	// Extract the shell-command surface for the audit log: Bash + the interactive-shell
-	// tools (shell_open's command, shell_send's text). Destructive/exfil gating is no
-	// longer hard-coded here — it now lives in the DB intercept rules, evaluated by
-	// applyIntercept below. Other tools record an empty command.
+	// tools (shell_open's command, shell_send's text). Other tools record an empty
+	// command.
 	var cmd string
 	switch ev.ToolName {
 	case "Bash", "shell_open":
@@ -74,13 +91,33 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		_ = json.Unmarshal(ev.Input, &in)
 		cmd = in.Text
 	}
-	g.record(ev.ToolName, "allow", "", cmd)
-	return g.applyIntercept(ctx, ev)
+	result := g.applyIntercept(ctx, ev)
+	if result.Decision != "block" {
+		g.record(ev.ToolName, "allow", "", cmd)
+	}
+	return result
 }
 
 // applyIntercept evaluates user-configured intercept rules against the tool call.
 // Both rules and the fallback judge receive the complete tool input.
 func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
+	if g.mustApproveTool(ev.ToolName) {
+		ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
+		if ctx.Err() != nil {
+			return g.block(ev.ToolName, systemBlockMessage("工作已取消，平台安全管控阻止执行"), "")
+		}
+		if g.interceptor == nil {
+			return g.block(ev.ToolName, systemBlockMessage("该高影响操作需要人工审批，但审批服务不可用"), "")
+		}
+		dec := intercept.Decision{
+			Action:  "ask",
+			Message: approvalMessage(ev.ToolName, ev.Input),
+		}
+		if !g.interceptor.HandleAsk(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input) {
+			return g.block(ev.ToolName, systemBlockMessage("人工审批未通过或不可用"), "")
+		}
+		return hook.Result{}
+	}
 	if g.interceptor == nil {
 		return hook.Result{}
 	}
@@ -121,6 +158,42 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 		return hook.Result{}
 	}
 	return hook.Result{}
+}
+
+func approvalMessage(toolName string, input []byte) string {
+	if toolName == "WebFetch" {
+		var request struct {
+			URL string `json:"url"`
+		}
+		if json.Unmarshal(input, &request) == nil && request.URL != "" {
+			return "ARTEX 安全策略要求人工审批此网络请求；请确认目标处于当前授权范围：" + request.URL
+		}
+	}
+	if toolName == "web_search" || toolName == "deepseek_search" {
+		var request struct {
+			Query string `json:"query"`
+		}
+		if json.Unmarshal(input, &request) == nil && request.Query != "" {
+			return "ARTEX 安全策略要求人工审批此外部搜索；请确认查询内容不含私有数据：" + request.Query
+		}
+	}
+	return "ARTEX 安全策略要求人工审批此高影响工具调用。"
+}
+
+func requiresHumanApproval(toolName string) bool {
+	if strings.HasPrefix(toolName, "mcp__") {
+		return true
+	}
+	switch toolName {
+	case "Bash", "shell_open", "shell_send", "Write", "Edit", "MultiEdit",
+		"WebFetch", "web_search", "deepseek_search",
+		"create_custom_tool", "update_custom_tool",
+		"create_mcp", "update_mcp",
+		"create_skill", "update_skill_file":
+		return true
+	default:
+		return false
+	}
 }
 
 // systemBlockMessage frames an intercept block as an ARTEX platform-governance

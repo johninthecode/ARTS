@@ -163,9 +163,11 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		NonStreaming: c.nonStreaming(), // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:    c.maxTokens(),    // 0 = 不发上限,由服务端默认值决定
 	}
-	if c.guard != nil {
-		opts.Hooks = c.guard.Hooks()
+	g := c.guard
+	if g == nil {
+		g = guard.New()
 	}
+	opts.Hooks = g.Hooks()
 	if c.tx != nil { // persist raw human↔AI conversation; one accumulating file per thread
 		opts.Transcript = c.tx
 		opts.SessionID = sessionID

@@ -923,9 +923,9 @@ func (m *Manager) syncBrowserMCPProxy() {
 }
 
 // ensureBrowserMCPArgs keeps the built-in Playwright MCP runnable in the
-// application container. The production image intentionally runs the service
-// as root; Chromium refuses to start in that mode unless --no-sandbox is
-// passed. When report screenshots are enabled, use Playwright's isolated
+// application container. Chromium's sandbox stays enabled for the normal
+// unprivileged service user; --no-sandbox is only needed for root-run installs.
+// When report screenshots are enabled, use Playwright's isolated
 // profile mode as well: every MCP stdio client then gets an in-memory browser
 // context, so concurrent report writers cannot contend for the same persistent
 // profile lock. Keep this migration idempotent so an existing database is
@@ -943,8 +943,18 @@ func ensureBrowserMCPArgs(args []string, screenshotEnabled bool) []string {
 	if !has("--headless") {
 		out = append(out, "--headless")
 	}
-	if !has("--no-sandbox") {
-		out = append(out, "--no-sandbox")
+	if os.Geteuid() == 0 {
+		if !has("--no-sandbox") {
+			out = append(out, "--no-sandbox")
+		}
+	} else {
+		filtered := out[:0]
+		for _, arg := range out {
+			if arg != "--no-sandbox" && !strings.HasPrefix(arg, "--no-sandbox=") {
+				filtered = append(filtered, arg)
+			}
+		}
+		out = filtered
 	}
 	if screenshotEnabled && !has("--ignore-https-errors") {
 		out = append(out, "--ignore-https-errors")
@@ -1153,7 +1163,7 @@ func unixNanoOrZero(t *time.Time) int64 {
 	return t.UnixNano()
 }
 
-func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor) *Task {
+func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor, pg *pgdb.DB) *Task {
 	return &Task{
 		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID,
 		Name:       pt.Name,
@@ -1175,7 +1185,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		CoverageEnabled: pt.CoverageEnabled, ShareGlobalAssets: pt.ShareGlobalAssets, WorkerCount: pt.WorkerCount,
 		FirstRunAt: unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		ActiveRunSeconds: pt.ActiveRunSeconds, RunSegmentStartedAt: unixOrZero(pt.RunSegmentStartedAt),
-		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
+		Store: store, Guard: newApprovalGuard(ic, pg), notify: make(chan struct{}, 1),
 	}
 }
 
@@ -1228,7 +1238,7 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 	if err != nil {
 		return nil, err
 	}
-	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor, m.pg)
 	m.mu.Lock()
 	m.tasks[t.ID] = t
 	m.active = t.ID
@@ -1427,7 +1437,7 @@ func (m *Manager) LoadExisting() []*Task {
 		if _, ok := m.tasks[id]; ok {
 			continue
 		}
-		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor, m.pg)
 		m.tasks[id] = t
 		loaded = append(loaded, t)
 	}

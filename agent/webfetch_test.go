@@ -36,7 +36,7 @@ func (p *fetchFixtureProvider) Complete(_ context.Context, req llm.CompletionReq
 	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("finished")}}, "end_turn", llm.Usage{}, nil
 }
 
-func TestAgentSessionUsesConfiguredWebFetch(t *testing.T) {
+func TestAgentSessionWebFetchBlocksPrivateHosts(t *testing.T) {
 	for _, ua := range []string{"", "Captured-UA/1.0"} {
 		t.Run(ua, func(t *testing.T) {
 			t.Setenv("ARTEX_HTTP_USER_AGENT", ua)
@@ -62,8 +62,8 @@ func TestAgentSessionUsesConfiguredWebFetch(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if calls != 1 {
-				t.Fatalf("WebFetch calls = %d, want 1", calls)
+			if calls != 0 {
+				t.Fatalf("WebFetch reached a private fixture %d times, want 0", calls)
 			}
 		})
 	}

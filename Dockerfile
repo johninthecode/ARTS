@@ -40,6 +40,12 @@ COPY dist/${TARGETARCH}/artex /app/artex
 COPY start.sh /app/start.sh
 RUN chmod +x /app/artex /app/start.sh
 COPY skills/ /app/skills/
+# 运行服务与工具进程时使用非 root 用户，减少命令执行失陷后的容器权限。
+RUN groupadd --gid 1000 artex \
+    && useradd --uid 1000 --gid artex --create-home --shell /usr/sbin/nologin artex \
+    && mkdir -p /app/data \
+    && chown -R artex:artex /app
+USER artex:artex
 # data/（SQLite + jwt.key）持久化点
 VOLUME ["/app/data"]
 EXPOSE 8787 8788

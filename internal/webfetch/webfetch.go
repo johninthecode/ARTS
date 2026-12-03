@@ -1,7 +1,6 @@
 // Adapted from github.com/Autumn-27/norma/tool/webfetch.go at v0.4.3.
-// Keep the SDK tool metadata and fetch/render behavior; use ARTEX's explicit
-// HTTP identity for both the proxy attempt and its direct fallback. This local
-// adapter is needed until the SDK exposes request headers in actool.WebFetchConfig.
+// Keep the SDK tool metadata and fetch/render behavior while using ARTEX's
+// explicit HTTP identity. This adapter also enforces outbound destination checks.
 package webfetch
 
 import (
@@ -11,7 +10,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -25,24 +26,31 @@ import (
 
 // New keeps the SDK's schema, permission checks and tool metadata.
 func New(cfg actool.WebFetchConfig) actool.CoreTool {
+	return newWithPrivateAddresses(cfg, false)
+}
+
+func newWithPrivateAddresses(cfg actool.WebFetchConfig, allowPrivate bool) actool.CoreTool {
 	base := actool.NewWebFetch(cfg)
 	return actool.Build(actool.Spec{
 		Name: base.Name(), Description: base.Description(), Prompt: base.Prompt(),
 		Schema: base.InputSchema(), Permissions: base.CheckPermissions,
 		ReadOnly: base.IsReadOnly, Concurrent: base.IsConcurrencySafe,
-		Run: webFetchRunner(cfg),
+		Run: webFetchRunner(cfg, allowPrivate),
 	})
 }
 
 const maxFetchBytes = 2 << 20 // 2 MiB
 
-// newFetchClient returns an HTTP client honoring the proxy / TLS config.
-func newFetchClient(cfg actool.WebFetchConfig) *http.Client {
+// newFetchClient returns an HTTP client honoring the proxy / TLS config. Direct
+// connections pin DNS resolution to a validated public address to prevent rebinding.
+func newFetchClient(cfg actool.WebFetchConfig, allowPrivate bool) (*http.Client, error) {
 	tr := &http.Transport{}
 	if cfg.Proxy != "" {
-		if pu, err := url.Parse(cfg.Proxy); err == nil {
-			tr.Proxy = http.ProxyURL(pu)
+		pu, err := url.Parse(cfg.Proxy)
+		if err != nil || pu.Host == "" || (pu.Scheme != "http" && pu.Scheme != "https") {
+			return nil, fmt.Errorf("invalid WebFetch proxy URL")
 		}
+		tr.Proxy = http.ProxyURL(pu)
 	}
 	switch {
 	case cfg.InsecureTLS:
@@ -60,34 +68,92 @@ func newFetchClient(cfg actool.WebFetchConfig) *http.Client {
 			}
 		}
 	}
-	return &http.Client{Transport: tr}
+	if cfg.Proxy == "" && !allowPrivate {
+		dialer := &net.Dialer{Timeout: 10 * time.Second}
+		tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := resolvePublicHost(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
+		}
+	}
+	client := &http.Client{Transport: tr}
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("too many redirects")
+		}
+		if !allowPrivate {
+			return validatePublicURL(req.Context(), req.URL)
+		}
+		return nil
+	}
+	return client, nil
 }
 
-// proxyLikelyErr reports whether a fetch error is the kind a recording/MITM proxy
-// introduces — a closed tunnel (EOF / connection reset), a failed CONNECT, or a
-// TLS/HTTP2 mismatch — so a direct (no-proxy) retry may succeed. Name-resolution
-// failures and caller cancellation/timeout are target- or caller-side problems a
-// direct retry won't fix, so those return false (no retry).
-func proxyLikelyErr(err error) bool {
-	if err == nil {
+var nonPublicPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("2001::/32"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"),
+}
+
+func publicIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || ip.IsUnspecified() {
 		return false
 	}
-	s := strings.ToLower(err.Error())
-	for _, n := range []string{"no such host", "context canceled", "context deadline", "timeout"} {
-		if strings.Contains(s, n) {
+	for _, prefix := range nonPublicPrefixes {
+		if prefix.Contains(ip) {
 			return false
 		}
 	}
-	for _, p := range []string{
-		"eof", "connection reset", "connection refused", "proxyconnect",
-		"broken pipe", "forcibly closed", "malformed", "http2", "http/2",
-		"tls:", "protocol error",
-	} {
-		if strings.Contains(s, p) {
-			return true
+	return true
+}
+
+func resolvePublicHost(ctx context.Context, host string) ([]netip.Addr, error) {
+	if ip, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
+		if !publicIP(ip) {
+			return nil, fmt.Errorf("WebFetch blocked non-public address")
+		}
+		return []netip.Addr{ip}, nil
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, fmt.Errorf("WebFetch could not resolve host: %w", err)
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("WebFetch host resolved to no addresses")
+	}
+	for _, ip := range ips {
+		if !publicIP(ip) {
+			return nil, fmt.Errorf("WebFetch blocked host resolving to a non-public address")
 		}
 	}
-	return false
+	return ips, nil
+}
+
+func validatePublicURL(ctx context.Context, target *url.URL) error {
+	if target == nil || (target.Scheme != "http" && target.Scheme != "https") ||
+		target.Hostname() == "" || target.User != nil {
+		return fmt.Errorf("WebFetch requires an HTTP(S) URL with a hostname and no credentials")
+	}
+	_, err := resolvePublicHost(ctx, target.Hostname())
+	return err
 }
 
 // staticAssetExts are file extensions WebFetch refuses: linked resources (scripts,
@@ -121,17 +187,12 @@ func staticAssetExt(rawURL string) string {
 	return ""
 }
 
-func webFetchRunner(cfg actool.WebFetchConfig) func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
-	client := newFetchClient(cfg)
-	// direct is the no-proxy fallback used when a proxied fetch fails for a
-	// proxy-caused reason (closed tunnel / failed CONNECT / TLS or HTTP2 mismatch):
-	// it bypasses the configured proxy so a recording/MITM hiccup doesn't fail an
-	// otherwise-reachable URL. nil when no proxy is configured (nothing to bypass).
-	var direct *http.Client
-	if cfg.Proxy != "" {
-		direct = newFetchClient(actool.WebFetchConfig{InsecureTLS: cfg.InsecureTLS})
-	}
+func webFetchRunner(cfg actool.WebFetchConfig, allowPrivate bool) func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+	client, clientErr := newFetchClient(cfg, allowPrivate)
 	return func(ctx context.Context, input json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+		if clientErr != nil {
+			return actool.Errorf("Error configuring WebFetch: " + clientErr.Error()), nil
+		}
 		var in struct {
 			URL     string `json:"url"`
 			Extract bool   `json:"extract"`
@@ -139,14 +200,22 @@ func webFetchRunner(cfg actool.WebFetchConfig) func(context.Context, json.RawMes
 		if err := json.Unmarshal(input, &in); err != nil {
 			return actool.Result{}, err
 		}
-		if !strings.HasPrefix(in.URL, "http://") && !strings.HasPrefix(in.URL, "https://") {
-			return actool.Errorf("Error: url must start with http:// or https://"), nil
-		}
 		if ext := staticAssetExt(in.URL); ext != "" {
 			return actool.Errorf("Error: WebFetch does not fetch static assets (" + ext + " file). It reads HTML pages, documentation, and API responses — not linked resources like scripts, styles, images, or fonts. Fetch the page that references this asset instead."), nil
 		}
 		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
+		target, err := url.Parse(in.URL)
+		if err != nil {
+			return actool.Errorf("Error: " + err.Error()), nil
+		}
+		if !allowPrivate {
+			if err := validatePublicURL(cctx, target); err != nil {
+				return actool.Errorf("Error: " + err.Error()), nil
+			}
+		} else if target.Scheme != "http" && target.Scheme != "https" {
+			return actool.Errorf("Error: url must use http:// or https://"), nil
+		}
 		req, err := http.NewRequestWithContext(cctx, http.MethodGet, in.URL, nil)
 		if err != nil {
 			return actool.Errorf("Error: " + err.Error()), nil
@@ -154,19 +223,6 @@ func webFetchRunner(cfg actool.WebFetchConfig) func(context.Context, json.RawMes
 		userAgent := httpidentity.UserAgent()
 		req.Header.Set("User-Agent", userAgent)
 		resp, err := client.Do(req)
-		// One direct retry when the proxied attempt failed for a proxy-caused reason.
-		// A non-proxy error (bad host, caller timeout/cancel) is returned as-is — a
-		// direct retry wouldn't fix it. The direct response is NOT captured by the proxy.
-		if err != nil && direct != nil && proxyLikelyErr(err) {
-			if r2, e2 := http.NewRequestWithContext(cctx, http.MethodGet, in.URL, nil); e2 == nil {
-				r2.Header.Set("User-Agent", userAgent)
-				if resp2, err2 := direct.Do(r2); err2 == nil {
-					resp, err = resp2, nil
-				} else {
-					err = err2 // surface the direct failure (more representative of the target)
-				}
-			}
-		}
 		if err != nil {
 			return actool.Errorf("Error fetching URL: " + err.Error()), nil
 		}

@@ -4186,7 +4186,7 @@ func (s *Server) setReporterBrowserScreenshotVisibility(enabled bool) error {
 			// Turning screenshots on is an explicit opt-in. Make the browser MCP
 			// usable in the shipped root-based container at the same time as the
 			// permission toggle, so the next reporter run gets a working browser
-			// instead of a deterministic Chromium sandbox error.
+			// with Chromium's sandbox enabled for the unprivileged service user.
 			if enabled {
 				server.Args = encodeJSON(ensureBrowserMCPArgs(decodeStrSlice(server.Args), true))
 				server.Enabled = true
@@ -4403,6 +4403,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			taskDir := filepath.Join(s.m.dir, "tasks", t.ID)
 			agentMsg := composeAgentMessage(agentMessage, req.Attachments, taskDir)
 			s.engine.BeginLLMCall(t.ID)
+			ctx = intercept.WithTaskContext(ctx, t.ID, "mainagent", emit)
 			_, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
 			s.engine.EndLLMCall(t.ID)
 			if err != nil && ctx.Err() == nil {

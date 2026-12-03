@@ -29,7 +29,28 @@ const judgeWorkerLane = "judge"
 // chatGuard returns a guard wired with the manager's interceptor, used for chat
 // conversations. Called once per applyLLM so a new LLM config always gets a fresh guard.
 func (s *Server) chatGuard() *guard.Guard {
-	return guard.NewWithInterceptor(s.m.interceptor)
+	return newApprovalGuard(s.m.interceptor, s.m.pg)
+}
+
+func newApprovalGuard(ic *intercept.Interceptor, pg *db.DB) *guard.Guard {
+	g := guard.NewWithInterceptor(ic)
+	if pg == nil {
+		return g
+	}
+	tools, err := pg.ListTools()
+	if err != nil {
+		log.Printf("[guard] 读取高影响工具目录失败: %v", err)
+		return g
+	}
+	var names []string
+	for _, tool := range tools {
+		switch tool.Kind {
+		case "command", "script", "http":
+			names = append(names, tool.Key)
+		}
+	}
+	g.RequireApprovalForTools(names)
+	return g
 }
 
 // wireInterceptReviewer installs the LLM fallback judge into the interceptor. The
